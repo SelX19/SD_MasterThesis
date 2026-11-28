@@ -50,7 +50,11 @@ DEFAULT_DB = os.environ.get(
 
 # Pinned and recorded with every run. Changing the model mid-study would
 # invalidate earlier runs, so the value is written into the runs table.
-DEFAULT_MODEL = "models/gemma-4-31b-it"
+
+# Selected after benchmarking: Flash Lite returned 3 parseable responses in
+# 3 s against Gemma's 2 in 146 s, despite Gemma's far larger daily quota.
+# A quota that cannot be consumed in the available time is not capacity.
+DEFAULT_MODEL = "models/gemini-3.5-flash-lite"
 
 # Per-model free-tier ceilings, read from the AI Studio rate-limit console.
 LIMITS = {
@@ -259,6 +263,123 @@ DOMAIN_MAP = {
     "General": "General",
 }
 
+# Each domain is anchored to the component names that belong to it. An
+# abstract description alone ("version control operations") performed
+# poorly: the model matches concrete terms that appear in report text far
+# more readily than a category invented for this study.
+DOMAIN_SCOPE = {
+    "Core VCS": "owns the components Git, branch, remote, Stash, Mercurial "
+                "and hg. Version control itself: commits, branches, merges, "
+                "rebases, stashes, tags, fetching and pushing to remotes, "
+                "cloning, repository corruption, Git or Mercurial errors",
+    "Integrations": "owns the components Bitbucket, REST, Web, Askpass and "
+                    "MercurialCredentialManager. Connections outward: "
+                    "Bitbucket or GitHub accounts, hosting services, "
+                    "authentication, passwords, tokens, OAuth, credential "
+                    "storage, APIs",
+    "Client and UX": "owns the components UX, ChangeSetViewManager, Beta and "
+                     "mac. The application itself: windows, dialogs, layout, "
+                     "theming, fonts, the commit log and diff views, "
+                     "keyboard and mouse behaviour",
+    "General": "owns the component General. Installation and update "
+               "problems, crashes with no identified area, performance, "
+               "and reports spanning several areas or too vague to place",
+}
+
+# ---------------------------------------------------------------- Router
+
+def build_router_prompt(ep, n_examples=12):
+    """The Router sees the report and the team scopes - never the recorded
+    component, which is itself a value under evaluation. Routing on the
+    true component would leak the answer key into every agent downstream."""
+    i = ep["input"]
+    parts = [
+        "You are the intake lead for the Sourcetree for Windows bug tracker. "
+        "Every report is tagged with one component, and each component "
+        "belongs to one of four specialist teams. Your job is to identify "
+        "the component this report concerns; the team follows from it.\n\n"
+        "The teams and what they own:\n"
+    ]
+    for d in i["valid_domains"]:
+        parts.append(f"- {d}: {DOMAIN_SCOPE.get(d, '')}\n")
+
+    parts.append(f"\nComponents: {', '.join(i['valid_components'])}\n")
+
+    parts.append("\nRecent reports, their component and their team:\n")
+    for r in i["reference_examples"][-n_examples:]:
+        dom = DOMAIN_MAP.get(r["component"])
+        if dom:
+            parts.append(f"- \"{r['summary']}\" -> {r['component']} ({dom})\n")
+
+    parts.append("\n--- REPORT TO ROUTE ---\n")
+    parts.append(f"Summary: {i['summary']}\n")
+    if i.get("description"):
+        parts.append(f"Description: {i['description'][:1500]}\n")
+    parts.append(f"Type: {i['issue_type']}\n")
+
+    parts.append("\nWhich component does this report concern? Choose the "
+                 "most specific one the report supports. General is for "
+                 "reports naming no identifiable area; it is not a "
+                 "default.\n")
+    parts.append("Respond with ONLY a JSON object, no markdown fences:\n")
+    parts.append('{"component": "one of the components above", '
+                 '"reasoning": "one short sentence"}')
+    return "".join(parts)
+
+
+def route(client, ep, limiter, model, pool, k, log):
+    """Predict the component, from which the owning domain follows.
+
+    Returns (component, domain, confidence, usage, seconds).
+
+    The component is PREDICTED, never read from the episode's truth -
+    reading it would leak the answer key into every agent downstream.
+    Routing at component granularity rather than domain granularity is
+    deliberate: the four domains are an abstraction introduced for this
+    study, while component names appear literally in report text.
+    """
+    prompt = build_router_prompt(ep)
+    futures = [pool.submit(call_model, client, prompt, limiter,
+                           TEMPERATURE, model) for _ in range(k)]
+
+    votes, usage_tot, secs_tot = [], Counter(), 0.0
+    for n, fut in enumerate(futures):
+        raw, usage, secs, err = fut.result()
+        secs_tot += secs
+        usage_tot.update(usage)
+        parsed = parse_json(raw)
+        log.append({"episode_id": ep["episode_id"], "agent": "router",
+                    "sample": n + 1, "ok": parsed is not None, "error": err,
+                    "raw": (raw or "")[:500], **usage})
+        if parsed and parsed.get("component"):
+            votes.append(str(parsed["component"]).strip())
+
+    if not votes:
+        return None, None, 0.0, usage_tot, secs_tot
+    top, n = Counter(votes).most_common(1)[0]
+    # An invented component is a failure, not a near miss.
+    if top not in ep["input"]["valid_components"]:
+        return None, None, 0.0, usage_tot, secs_tot
+    return top, DOMAIN_MAP.get(top), n / len(votes), usage_tot, secs_tot
+
+
+def run_router(client, ep, limiter, k, log, model, pool):
+    """Routing alone, so its accuracy can be measured independently."""
+    comp, domain, conf, usage, secs = route(client, ep, limiter, model, pool, k, log)
+    ok = sum(1 for l in log if l["episode_id"] == ep["episode_id"]
+             and l["agent"] == "router" and l["ok"])
+    return {
+        "predictions": ({"component": comp, "domain": domain}
+                        if domain else {}),
+        "confidence": ({"component": conf, "domain": conf}
+                       if domain else {}),
+        "meta": {"tokens_in": usage["tokens_in"],
+                 "tokens_out": usage["tokens_out"],
+                 "tokens_thinking": usage["tokens_thinking"],
+                 "seconds": round(secs, 2),
+                 "samples_ok": ok, "samples_failed": k - ok, "calls": k},
+    }
+
 
 # -------------------------------------------------------------------- arms
 
@@ -318,7 +439,7 @@ def run_a0(client, ep, limiter, k, log, model, pool):
     }
 
 
-ARMS = {"A0": run_a0}
+ARMS = {"A0": run_a0, "ROUTER": run_router}
 
 
 # -------------------------------------------------------------------- main
@@ -385,15 +506,25 @@ def main():
                      "rep": args.rep, **out})
         p = out["predictions"]
         ok = out["meta"]["samples_ok"]
-        print(f"  [{n:>3}/{len(episodes)}] {ep['episode_id']}  "
-              f"sev={p.get('severity', '-'):<9} comp={p.get('component', '-'):<14} "
-              f"ok={ok}/{args.k}  {time.time() - t0:.0f}s", flush=True)
+        if args.arm == "ROUTER":
+            truth = ep["truth"]["domain"]
+            got = p.get("domain", "-")
+            mark = "OK " if got == truth else "XX "
+            print(f"  [{n:>3}/{len(episodes)}] {mark}{ep['episode_id']}  "
+                  f"routed={str(got):<16} truth={truth:<16} "
+                  f"{time.time() - t0:.0f}s", flush=True)
+        else:
+            print(f"  [{n:>3}/{len(episodes)}] {ep['episode_id']}  "
+                  f"sev={p.get('severity', '-'):<9} "
+                  f"comp={p.get('component', '-'):<14} "
+                  f"ok={ok}/{args.k}  {time.time() - t0:.0f}s", flush=True)
     finished = datetime.now(timezone.utc)
     pool.shutdown(wait=True)
 
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    path = outdir / f"{args.arm}_{args.split}_r{args.rep}.jsonl"
+    tag = args.model.split("/")[-1].replace(".", "")
+    path = outdir / f"{args.arm}_{args.split}_r{args.rep}_{tag}.jsonl"
     with path.open("w", encoding="utf-8") as f:
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
