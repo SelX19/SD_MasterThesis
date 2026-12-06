@@ -474,6 +474,78 @@ def run_review(client, ep, agent, orch, answer, reasoning,
     # agreement.
     return answer, agreed, usage, secs, answer, orch_reasoning
 
+# Set in main(). The arm functions have a fixed signature, so the
+# database handle and run id are reached this way rather than threaded
+# through every call in the chain.
+_ENGINE = None
+_RUN_ID = None
+_INTERFACE = "cli"
+
+
+def record_escalation(ep, label, agent, orch, agent_answer, agent_reasoning,
+                      orch_answer, orch_reasoning):
+    """Insert a pending approval and return its id.
+
+    Written the moment the disagreement occurs, by both interfaces, so
+    the approvals table holds the same rows however the decision was
+    taken and the measurements do not depend on the interface.
+    """
+    i = ep["input"]
+    ctx = {"summary": i["summary"],
+           "description": i.get("description"),
+           "issue_type": i["issue_type"],
+           "created": i["created"],
+           "has_attachment": bool(i["has_attachment"]),
+           "domain": orch["domain"],
+           "valid": i[VALID_FOR[label]]}
+    with _ENGINE.begin() as con:
+        return con.execute(text("""
+            INSERT INTO approvals
+              (run_id, episode_id, label, agent_name, agent_answer,
+               agent_reasoning, orch_name, orch_answer, orch_reasoning,
+               context, status)
+            VALUES (:run, :ep, :lab, :an, :aa, :ar, :on, :oa, :orr,
+                    CAST(:ctx AS jsonb), 'pending')
+            RETURNING id"""),
+            {"run": _RUN_ID, "ep": ep["episode_id"], "lab": label,
+             "an": agent["name"], "aa": agent_answer, "ar": agent_reasoning,
+             "on": orch["name"], "oa": orch_answer, "orr": orch_reasoning,
+             "ctx": json.dumps(ctx)}).scalar()
+
+
+def resolve_escalation(approval_id, answer, action, decision_seconds):
+    """Mark an approval decided. latency_seconds is computed in the
+    database from created_at, so it covers the whole period the run was
+    blocked, including any time the operator was away."""
+    with _ENGINE.begin() as con:
+        con.execute(text("""
+            UPDATE approvals
+               SET human_answer=:a, action=:act, decision_seconds=:ds,
+                   decided_at=now(),
+                   latency_seconds=EXTRACT(EPOCH FROM (now() - created_at)),
+                   status='decided'
+             WHERE id=:id"""),
+            {"a": answer, "act": action, "ds": decision_seconds,
+             "id": approval_id})
+
+def wait_for_web_decision(approval_id, poll_seconds=2, timeout=3600):
+    """Block until the interface records a decision for this row."""
+    print(f"    [escalation #{approval_id} waiting at "
+          f"http://localhost:8000 ]", flush=True)
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        with _ENGINE.connect() as con:
+            row = con.execute(text(
+                "SELECT status, human_answer, action FROM approvals "
+                "WHERE id=:id"), {"id": approval_id}).mappings().first()
+        if row and row["status"] == "decided":
+            print(f"    [decided: {row['human_answer']} "
+                  f"({row['action']})]", flush=True)
+            return row["human_answer"], row["action"]
+        time.sleep(poll_seconds)
+    raise SystemExit(f"No decision for approval #{approval_id} within "
+                     f"{timeout}s. Is the interface running?")
+
 def ask_human(ep, label, agent, orch, agent_answer, agent_reasoning,
               orch_answer, orch_reasoning):
     """Present a disagreement to the human and record the decision.
@@ -678,7 +750,6 @@ def _mas(client, ep, limiter, log, model, pool, human):
 
     board = [{"author": "router", "key": "domain", "value": domain,
               "reasoning": f"component predicted as {comp}"}]
-    escalations = []
 
     for agent in (agents["severity-agent"], agents["resolution-agent"]):
         label = agent["answers"]
@@ -706,16 +777,16 @@ def _mas(client, ep, limiter, log, model, pool, human):
         esc = False
         if agreed is False and human:
             esc = True
-            final, action, latency = ask_human(
+            approval_id = record_escalation(
                 ep, label, agent, orch, answer, reasoning,
                 orch_answer, orch_reasoning)
-            escalations.append({
-                "label": label, "agent_name": agent["name"],
-                "agent_answer": answer, "agent_reasoning": reasoning,
-                "orch_name": orch["name"], "orch_answer": orch_answer,
-                "orch_reasoning": orch_reasoning,
-                "human_answer": final, "action": action,
-                "latency_seconds": round(latency, 2)})
+            if _INTERFACE == "web":
+                final, action = wait_for_web_decision(approval_id)
+            else:
+                final, action, secs = ask_human(
+                    ep, label, agent, orch, answer, reasoning,
+                    orch_answer, orch_reasoning)
+                resolve_escalation(approval_id, final, action, secs)
             board.append({"author": "human", "key": label,
                           "value": final, "reasoning": action})
 
@@ -742,7 +813,6 @@ def _mas(client, ep, limiter, log, model, pool, human):
                  "agreements": agreements,
                  "n_escalated": sum(1 for v in escalated.values() if v),
                  "blackboard": board,
-                 "escalations": escalations,
                  "samples_ok": ok, "samples_failed": max(calls - ok, 0),
                  "calls": calls},
     }
@@ -846,18 +916,25 @@ def ensure_tables(engine):
               key text, value text, reasoning text,
               created_at timestamptz DEFAULT now())"""))
 
-        # One row per escalation. Source of the human-involvement
-        # metrics: escalation rate, decision acceptance rate, approval
-        # latency, and whether the human sided with the agent or its
-        # orchestrator.
+        # One row per escalation, written the moment it is raised and
+        # resolved when the decision arrives. Both interfaces write the
+        # same rows, so the measurements do not depend on which is used.
+        # `context` is denormalised so the interface renders from one
+        # query rather than joining back through episodes and issues.
+        con.execute(text("DROP TABLE IF EXISTS approvals"))
         con.execute(text("""
-            CREATE TABLE IF NOT EXISTS approvals (
+            CREATE TABLE approvals (
+              id serial PRIMARY KEY,
               run_id text, episode_id text, label text,
               agent_name text, agent_answer text, agent_reasoning text,
               orch_name text, orch_answer text, orch_reasoning text,
+              context jsonb,
+              status text DEFAULT 'pending',
               human_answer text, action text,
               latency_seconds double precision,
-              created_at timestamptz DEFAULT now())"""))
+              decision_seconds double precision,
+              created_at timestamptz DEFAULT now(),
+              decided_at timestamptz)"""))
 
 def main():
     ap = argparse.ArgumentParser()
@@ -872,6 +949,10 @@ def main():
     ap.add_argument("--rep", type=int, default=1)
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--workers", type=int, default=WORKERS)
+    ap.add_argument("--interface", default="cli", choices=["cli", "web"],
+                    help="where Arm C asks for a decision. cli prompts in "
+                         "the terminal; web waits for homas_ui.py. Both "
+                         "write identical approvals rows.")
     ap.add_argument("--preview", action="store_true",
                     help="print a built prompt and exit, no API calls")
     args = ap.parse_args()
@@ -889,6 +970,11 @@ def main():
     rpm, rpd = LIMITS.get(args.model, (15, 500))
     limiter = RateLimiter(rpm, rpd)
 
+    global _ENGINE, _RUN_ID, _INTERFACE
+    _ENGINE = create_engine(args.db, pool_pre_ping=True)
+    _INTERFACE = args.interface
+    ensure_tables(_ENGINE)
+
     episodes = [json.loads(l) for l in open(args.episodes, encoding="utf-8")]
     episodes = [e for e in episodes if e["split"] == args.split]
     if args.limit:
@@ -899,6 +985,7 @@ def main():
     print(f"\nrun {run_id}\n  model {args.model}  k={args.k}  "
           f"{rpm} rpm / {rpd} rpd  {args.workers} workers\n  "
           f"{len(episodes)} episodes  ~{len(episodes) * args.k} calls\n")
+    _RUN_ID = run_id
 
     started = datetime.now(timezone.utc)
     rows, log = [], []
@@ -940,8 +1027,6 @@ def main():
     # the predictions file stays readable.
     board_rows = [{**b, "run_id": run_id, "episode_id": r["episode_id"]}
                   for r in rows for b in r["meta"].pop("blackboard", [])]
-    appr_rows = [{**a, "run_id": run_id, "episode_id": r["episode_id"]}
-                 for r in rows for a in r["meta"].pop("escalations", [])]
 
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -956,8 +1041,7 @@ def main():
     for r in rows:
         tot.update({k: v for k, v in r["meta"].items() if isinstance(v, (int, float))})
 
-    engine = create_engine(args.db)
-    ensure_tables(engine)
+    engine = _ENGINE          # created before the run, tables already ensured
     with engine.begin() as con:
         con.execute(text("""
             INSERT INTO runs VALUES (:run_id,:arm,:split,:model,:temperature,
@@ -974,10 +1058,6 @@ def main():
     if board_rows:
         pd.DataFrame(board_rows).to_sql("blackboard", engine,
                                         if_exists="append", index=False)
-    if appr_rows:
-        pd.DataFrame(appr_rows).to_sql("approvals", engine,
-                                       if_exists="append", index=False)
-        print(f"  {len(appr_rows)} escalations recorded")
 
     print(f"\nwritten: {path}")
     print(f"  {tot['tokens_in']:,} in + {tot['tokens_thinking']:,} thinking "
