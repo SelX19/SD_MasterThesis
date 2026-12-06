@@ -31,6 +31,7 @@ import random
 import re
 import threading
 import time
+import tomllib
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -71,7 +72,9 @@ MAX_OUTPUT_TOKENS = 800
 # the setting simply behave as before.
 THINKING_BUDGET = 0
 TIMEOUT_MS = 120_000
-K_SAMPLES = 5
+# Reduced from 5: self-consistency was shown not to discriminate
+# (F3), so the extra samples bought nothing and cost 40% of A0's quota.
+K_SAMPLES = 3
 MAX_RETRIES = 4
 WORKERS = 8                # calls in flight; the limiter still governs rate
 
@@ -263,6 +266,208 @@ DOMAIN_MAP = {
     "General": "General",
 }
 
+# ------------------------------------------------- agent definitions
+
+AGENTS_DIR = Path(__file__).resolve().parent / "agents"
+
+
+def load_agents(path=AGENTS_DIR):
+    """Read the TOML agent definitions into {name: definition}.
+
+    Definitions are data, not code. The same two functional-agent files
+    serve all four domains, with the domain injected when the prompt is
+    built, so there are two definitions but eight runtime agents. What
+    varies between domains is the orchestrator's context, never a
+    hand-written variant of the functional prompt - otherwise a
+    difference between domains could be the prompt rather than the
+    architecture.
+    """
+    defs = {}
+    for f in sorted(Path(path).glob("*.toml")):
+        with open(f, "rb") as fh:
+            d = tomllib.load(fh)
+        if "name" not in d:
+            raise SystemExit(f"{f.name}: no 'name' field")
+        defs[d["name"]] = d
+    if not defs:
+        raise SystemExit(f"No agent definitions found in {path}")
+    return defs
+
+
+def orchestrator_for(agents, domain):
+    """The orchestrator that owns this domain."""
+    for d in agents.values():
+        if d.get("role") == "orchestrator" and d.get("domain") == domain:
+            return d
+    return None
+
+
+VALID_FOR = {
+    "severity": "valid_severities",
+    "resolution_class": "valid_resolution_classes",
+}
+
+
+def build_functional_prompt(ep, agent, orch, n_examples=20):
+    """One agent, one label, and only the context that label requires.
+
+    Reference examples are filtered to the fields named in the agent's
+    sees_reference_fields. The severity agent sees summary and severity
+    and never learns which component or outcome those earlier reports
+    received. This filtering is the thesis hypothesis that a layered
+    architecture narrows context, made executable and so measurable
+    against Arm A0, where a single agent sees every field of all twenty
+    examples.
+    """
+    i = ep["input"]
+    label = agent["answers"]
+    fields = agent["sees_reference_fields"]
+    domain = orch["domain"]
+
+    parts = [agent["instruction"].format(domain=domain).strip(), "\n\n"]
+    parts.append(orch["context"].format(domain=domain).strip())
+
+    parts.append("\n\nReports your team has handled before:\n")
+    for r in i["reference_examples"][-n_examples:]:
+        bits = []
+        for f in fields:
+            v = r.get(f)
+            if v is None:
+                continue
+            bits.append(f'"{v}"' if f == "summary" else str(v))
+        if len(bits) >= 2:
+            parts.append("- " + " -> ".join(bits) + "\n")
+
+    parts.append("\n--- REPORT TO ASSESS ---\n")
+    parts.append(f"Summary: {i['summary']}\n")
+    if i.get("description"):
+        parts.append(f"Description: {i['description']}\n")
+    parts.append(f"Type: {i['issue_type']}\n")
+    parts.append(f"Reported: {i['created']}\n")
+    parts.append(f"Attachment included: "
+                 f"{'yes' if i['has_attachment'] else 'no'}\n")
+
+    valid = i[VALID_FOR[label]]
+    parts.append(f"\nRecord the {label} for this report, one of: "
+                 f"{', '.join(valid)}\n")
+    parts.append("Give your reasoning in one or two sentences. Your team "
+                 "lead will review it, so state what in the report led you "
+                 "to this judgement.\n")
+    parts.append("Respond with ONLY a JSON object, no markdown fences:\n")
+    parts.append('{"' + label + '": "...", "reasoning": "..."}')
+    return "".join(parts)
+
+
+def run_functional(client, ep, agent, orch, limiter, model, pool, log):
+    """One functional agent, one call.
+
+    Not sampled k times: in Arms B and C confidence comes from the
+    orchestrator's review, not from repeating the same agent. Arm A0
+    showed repeated sampling to be near-constant and, for the Router,
+    inversely related to accuracy.
+    """
+    label = agent["answers"]
+    prompt = build_functional_prompt(ep, agent, orch)
+    raw, usage, secs, err = call_model(client, prompt, limiter,
+                                       TEMPERATURE, model)
+    parsed = parse_json(raw)
+
+    log.append({"episode_id": ep["episode_id"],
+                "agent": f"{orch['domain']}/{agent['name']}",
+                "sample": 1, "ok": parsed is not None, "error": err,
+                "raw": (raw or "")[:500], **usage})
+
+    answer = reasoning = None
+    if parsed:
+        answer = parsed.get(label)
+        reasoning = parsed.get("reasoning")
+        if answer is not None and str(answer) not in ep["input"][VALID_FOR[label]]:
+            answer = None          # an invented label is a failure
+    return answer, reasoning, usage, secs
+
+def build_review_prompt(ep, agent, orch, answer, reasoning):
+    """The orchestrator reviews one functional agent's judgement.
+
+    It sees the report and the agent's conclusion with its reasoning,
+    in its own context - not the agent's prompt, and not the reference
+    examples the agent worked from. The vantage point is deliberately
+    different. Arm A0 showed that sampling one agent repeatedly produces
+    near-constant agreement, and for the Router that agreement was
+    inversely related to accuracy; a reviewer who has seen the argument
+    but not the evidence behind it is a structurally different signal.
+    """
+    i = ep["input"]
+    label = agent["answers"]
+    domain = orch["domain"]
+
+    parts = [orch["context"].format(domain=domain).strip(), "\n\n"]
+    parts.append("--- REPORT ---\n")
+    parts.append(f"Summary: {i['summary']}\n")
+    if i.get("description"):
+        parts.append(f"Description: {i['description']}\n")
+    parts.append(f"Type: {i['issue_type']}\n")
+    parts.append(f"Reported: {i['created']}\n")
+    parts.append(f"Attachment included: "
+                 f"{'yes' if i['has_attachment'] else 'no'}\n")
+
+    # The orchestrator sees the same precedents as its agent. Withholding
+    # them produced a systematic downgrade: five of seven overrides on
+    # the development set lowered severity, because the orchestrator was
+    # applying a generic rubric while the agent had calibrated to how
+    # this team actually labels. A team lead has seen more of the team's
+    # precedents than a junior engineer, not fewer.
+    label_field = agent["sees_reference_fields"][-1]
+    parts.append("\n--- HOW YOUR TEAM HAS LABELLED PREVIOUS REPORTS ---\n")
+    for r in i["reference_examples"][-20:]:
+        v = r.get(label_field)
+        if v is not None:
+            parts.append(f'- "{r["summary"]}" -> {v}\n')
+    parts.append("\n--- YOUR TEAM MEMBER'S JUDGEMENT ---\n")
+    parts.append(f"{agent['name']} recorded {label}: {answer}\n")
+    parts.append(f"Their reasoning: {reasoning}\n")
+
+    parts.append("\n" + orch["review_instruction"].format(domain=domain).strip())
+    parts.append(f"\n\nValid values for {label}: "
+                 f"{', '.join(i[VALID_FOR[label]])}\n")
+    parts.append("Respond with ONLY a JSON object, no markdown fences:\n")
+    parts.append('{"agree": true or false, "answer": "the value you '
+                 'consider correct", "reasoning": "one sentence"}')
+    return "".join(parts)
+
+
+def run_review(client, ep, agent, orch, answer, reasoning,
+               limiter, model, pool, log):
+    """Returns (final_answer, agreed, usage, seconds).
+
+    agreed is the confidence signal for Arms B and C. Where the
+    orchestrator disagrees, Arm B takes its correction - a team lead
+    overruling a team member - while Arm C refers the case to the human
+    instead. That difference is the whole distinction between the two
+    arms, and the agent definitions are identical across both.
+    """
+    label = agent["answers"]
+    prompt = build_review_prompt(ep, agent, orch, answer, reasoning)
+    raw, usage, secs, err = call_model(client, prompt, limiter,
+                                       TEMPERATURE, model)
+    parsed = parse_json(raw)
+
+    log.append({"episode_id": ep["episode_id"],
+                "agent": f"{orch['domain']}/review-{label}",
+                "sample": 1, "ok": parsed is not None, "error": err,
+                "raw": (raw or "")[:500], **usage})
+
+    if not parsed:
+        # A failed review leaves the agent's judgement standing, with no
+        # confidence signal rather than a fabricated one.
+        return answer, None, usage, secs
+
+    agreed = bool(parsed.get("agree"))
+    corrected = parsed.get("answer")
+    if (not agreed and corrected
+            and str(corrected) in ep["input"][VALID_FOR[label]]):
+        return str(corrected), False, usage, secs
+    return answer, agreed, usage, secs
+
 # Each domain is anchored to the component names that belong to it. An
 # abstract description alone ("version control operations") performed
 # poorly: the model matches concrete terms that appear in report text far
@@ -380,6 +585,67 @@ def run_router(client, ep, limiter, k, log, model, pool):
                  "samples_ok": ok, "samples_failed": k - ok, "calls": k},
     }
 
+def run_b(client, ep, limiter, k, log, model, pool):
+    """Arm B: Router -> domain orchestrator -> functional agents -> review.
+
+    Four calls per episode against Arm A0's five, and the difference is
+    not engineered away: resource efficiency is one of the metrics under
+    comparison, so the cost of each architecture is reported as measured.
+    """
+    agents = load_agents()
+
+    comp, domain, _, r_usage, r_secs = route(
+        client, ep, limiter, model, pool, 1, log)
+    if domain is None:
+        domain, comp = "General", "General"      # routing failed; generalist
+    orch = orchestrator_for(agents, domain)
+
+    predictions = {"component": comp, "domain": domain}
+    confidence, agreements = {}, {}
+    usage_tot, secs_tot = Counter(r_usage), r_secs
+    asked = set(ep["labels_requested"])
+
+    for agent in (agents["severity-agent"], agents["resolution-agent"]):
+        label = agent["answers"]
+        if label not in asked:
+            continue
+
+        answer, reasoning, u1, s1 = run_functional(
+            client, ep, agent, orch, limiter, model, pool, log)
+        usage_tot.update(u1)
+        secs_tot += s1
+        if answer is None:
+            continue
+
+        final, agreed, u2, s2 = run_review(
+            client, ep, agent, orch, answer, reasoning,
+            limiter, model, pool, log)
+        usage_tot.update(u2)
+        secs_tot += s2
+
+        predictions[label] = final
+        agreements[label] = agreed
+        # Binary by construction: the orchestrator either stands behind
+        # its team member's call or it does not.
+        confidence[label] = (None if agreed is None else float(agreed))
+
+    calls = 1 + 2 * len([l for l in asked if l in ("severity",
+                                                   "resolution_class")])
+    ok = sum(1 for l in log if l["episode_id"] == ep["episode_id"] and l["ok"])
+    return {
+        "predictions": predictions,
+        "confidence": confidence,
+        "meta": {"tokens_in": usage_tot["tokens_in"],
+                 "tokens_out": usage_tot["tokens_out"],
+                 "tokens_thinking": usage_tot["tokens_thinking"],
+                 "seconds": round(secs_tot, 2),
+                 "domain_routed_to": domain,
+                 "orchestrator": orch["name"],
+                 "agreements": agreements,
+                 "samples_ok": ok, "samples_failed": max(calls - ok, 0),
+                 "calls": calls},
+    }
+
 
 # -------------------------------------------------------------------- arms
 
@@ -439,7 +705,7 @@ def run_a0(client, ep, limiter, k, log, model, pool):
     }
 
 
-ARMS = {"A0": run_a0, "ROUTER": run_router}
+ARMS = {"A0": run_a0, "ROUTER": run_router, "B": run_b}
 
 
 # -------------------------------------------------------------------- main
@@ -473,7 +739,13 @@ def main():
     ap.add_argument("--rep", type=int, default=1)
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--workers", type=int, default=WORKERS)
+    ap.add_argument("--preview", action="store_true",
+                    help="print a built prompt and exit, no API calls")
     args = ap.parse_args()
+
+    if args.preview:
+        _preview()
+        return
 
     if args.split == "held_out":
         print("\n!! HELD-OUT SET. Run this once, when the system is finished.")
@@ -513,6 +785,15 @@ def main():
             print(f"  [{n:>3}/{len(episodes)}] {mark}{ep['episode_id']}  "
                   f"routed={str(got):<16} truth={truth:<16} "
                   f"{time.time() - t0:.0f}s", flush=True)
+        elif args.arm == "B":
+            ag = out["meta"]["agreements"]
+            marks = " ".join(
+                f"{l[:3]}={'OK' if v else ('XX' if v is False else '??')}"
+                for l, v in ag.items())
+            print(f"  [{n:>3}/{len(episodes)}] {ep['episode_id']}  "
+                  f"-> {out['meta']['domain_routed_to']:<14} "
+                  f"sev={out['predictions'].get('severity', '-'):<9} "
+                  f"{marks}  {time.time() - t0:.0f}s", flush=True)
         else:
             print(f"  [{n:>3}/{len(episodes)}] {ep['episode_id']}  "
                   f"sev={p.get('severity', '-'):<9} "
@@ -524,7 +805,8 @@ def main():
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     tag = args.model.split("/")[-1].replace(".", "")
-    path = outdir / f"{args.arm}_{args.split}_r{args.rep}_{tag}.jsonl"
+    path = (outdir /
+            f"{args.arm}_{args.split}_r{args.rep}_{tag}_{run_id[-15:]}.jsonl")
     with path.open("w", encoding="utf-8") as f:
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
@@ -555,6 +837,19 @@ def main():
     print(f"\nScore it:\n  python m1_score.py --predictions {path} "
           f"--split {args.split} --db \"{args.db}\"")
 
+def _preview():
+    """Print a built prompt without calling the API, so the context
+    narrowing can be inspected directly."""
+    agents = load_agents()
+    print(f"loaded {len(agents)} definitions: {', '.join(sorted(agents))}\n")
+    ep = json.loads(open("episodes/episodes.jsonl", encoding="utf-8")
+                    .readline())
+    orch = orchestrator_for(agents, ep["truth"]["domain"])
+    print(f"episode {ep['episode_id']}  domain {ep['truth']['domain']}  "
+          f"-> {orch['name']}\n")
+    print("=" * 70)
+    print(build_functional_prompt(ep, agents["severity-agent"], orch))
+    print("=" * 70)
 
 if __name__ == "__main__":
     main()

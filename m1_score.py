@@ -114,6 +114,14 @@ def score_label(episodes, preds, label, baseline_class=None):
     pr = pairs(episodes, preds, label)
     if not pr:
         return None
+
+    # An arm that never attempts a label is not scored on it. The Router
+    # predicts component and domain only; counting its silence on
+    # severity as fifteen wrong answers says nothing about the Router and
+    # clutters the comparison. An arm that does attempt a label and
+    # sometimes fails is still penalised, which is the behaviour we want.
+    if all(b == "<none>" for _, b in pr):
+        return None
     y_true = [a for a, _ in pr]
     y_pred = [b for _, b in pr]
 

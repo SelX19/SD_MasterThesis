@@ -33,6 +33,7 @@ USAGE
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -44,7 +45,14 @@ from sklearn.model_selection import StratifiedKFold
 from sklearn.pipeline import Pipeline
 from sqlalchemy import create_engine, text
 
-DEFAULT_DB = "postgresql+psycopg://homas:homas@localhost:5432/homas"
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+DEFAULT_DB = os.environ.get(
+    "DATABASE_URL", "postgresql+psycopg://homas:homas@localhost:5432/homas")
 SEED = 20261117
 
 RESOLUTION_MAP = {

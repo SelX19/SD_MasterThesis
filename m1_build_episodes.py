@@ -37,6 +37,7 @@ Usage
 
 import argparse
 import json
+import os
 import random
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -44,7 +45,14 @@ from pathlib import Path
 import pandas as pd
 from sqlalchemy import create_engine, text
 
-DEFAULT_DB = "postgresql+psycopg://homas:homas@localhost:5432/homas"
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+DEFAULT_DB = os.environ.get(
+    "DATABASE_URL", "postgresql+psycopg://homas:homas@localhost:5432/homas")
 SEED = 20261117
 
 N_DEV = 15
@@ -116,17 +124,44 @@ def reference_pool(df):
 
 
 def build_references(pool, target_created, n):
-    """The n issues most recently RESOLVED before target_created.
+    """n examples drawn from issues RESOLVED before target_created.
 
-    Strict truncation: an example must have been decided before the target
-    issue arrived, so nothing from after the decision point can leak in.
+    Strict truncation is unchanged: an example must have been decided
+    before the target issue arrived, so nothing from after the decision
+    point can leak in.
+
+    Within that constraint the sample is stratified across
+    severity x resolution_class rather than taken as the n most recent.
+    Recency alone proved badly biased. Spam and invalid submissions are
+    closed within hours while genuine defects take a median of 125 days,
+    so the issues most recently resolved before any given date are
+    overwhelmingly junk: an inspection of one episode found all twenty
+    reference examples to concern unrelated products. Stratifying
+    guarantees each label class is demonstrated, and the most recently
+    resolved issue is taken within each cell, so recency is preserved
+    where it does not distort.
     """
     prior = pool[pool["resolved"] < target_created]
     if len(prior) < MIN_REFERENCE:
         return None
+
+    cells = defaultdict(list)
+    for r in prior.itertuples():
+        cells[(r.severity, r.resolution_class)].append(r)
+    for v in cells.values():
+        v.sort(key=lambda r: r.resolved)       # oldest first; pop takes newest
+
+    keys = sorted(cells, key=lambda k: (str(k[0]), str(k[1])))
+    picked = []
+    while len(picked) < n and any(cells[k] for k in keys):
+        for k in keys:
+            if cells[k] and len(picked) < n:
+                picked.append(cells[k].pop())
+
+    picked.sort(key=lambda r: r.resolved)
     return [{"summary": r.summary, "severity": r.severity,
              "component": r.component, "resolution_class": r.resolution_class}
-            for r in prior.tail(n).itertuples()]
+            for r in picked]
 
 
 def make_episode(row, refs, components):
