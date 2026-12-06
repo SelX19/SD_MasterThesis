@@ -434,16 +434,15 @@ def build_review_prompt(ep, agent, orch, answer, reasoning):
                  'consider correct", "reasoning": "one sentence"}')
     return "".join(parts)
 
-
 def run_review(client, ep, agent, orch, answer, reasoning,
                limiter, model, pool, log):
-    """Returns (final_answer, agreed, usage, seconds).
+    """Returns (final, agreed, usage, seconds, orch_answer, orch_reasoning).
 
     agreed is the confidence signal for Arms B and C. Where the
     orchestrator disagrees, Arm B takes its correction - a team lead
     overruling a team member - while Arm C refers the case to the human
-    instead. That difference is the whole distinction between the two
-    arms, and the agent definitions are identical across both.
+    instead. That branch is the whole difference between the two arms;
+    the agent definitions are identical across both.
     """
     label = agent["answers"]
     prompt = build_review_prompt(ep, agent, orch, answer, reasoning)
@@ -459,14 +458,79 @@ def run_review(client, ep, agent, orch, answer, reasoning,
     if not parsed:
         # A failed review leaves the agent's judgement standing, with no
         # confidence signal rather than a fabricated one.
-        return answer, None, usage, secs
+        return answer, None, usage, secs, None, None
 
     agreed = bool(parsed.get("agree"))
     corrected = parsed.get("answer")
+    orch_reasoning = parsed.get("reasoning")
+
     if (not agreed and corrected
             and str(corrected) in ep["input"][VALID_FOR[label]]):
-        return str(corrected), False, usage, secs
-    return answer, agreed, usage, secs
+        return (str(corrected), False, usage, secs,
+                str(corrected), orch_reasoning)
+
+    # Disagreement without a usable alternative is not a disagreement we
+    # can act on, so the agent's answer stands and it is recorded as
+    # agreement.
+    return answer, agreed, usage, secs, answer, orch_reasoning
+
+def ask_human(ep, label, agent, orch, agent_answer, agent_reasoning,
+              orch_answer, orch_reasoning):
+    """Present a disagreement to the human and record the decision.
+
+    Both judgements are shown rather than the orchestrator's correction
+    alone. Before the orchestrator was given the team's precedents its
+    overrides were wrong 86% of the time; afterwards agent and
+    orchestrator were roughly equally reliable. Showing both is robust
+    to either being right, and mirrors a manager arbitrating between an
+    engineer and a team lead.
+
+    Returns (answer, action, latency_seconds).
+    """
+    i = ep["input"]
+    valid = i[VALID_FOR[label]]
+    bar = "=" * 72
+
+    print(f"\n{bar}\nESCALATION   {ep['episode_id']}   {label}\n{bar}")
+    print(f"Summary: {i['summary']}")
+    if i.get("description"):
+        d = i["description"]
+        print(f"Description: {d[:500]}{' ...' if len(d) > 500 else ''}")
+    print(f"Type: {i['issue_type']}   Reported: {i['created']}   "
+          f"Attachment: {'yes' if i['has_attachment'] else 'no'}")
+
+    print(f"\n  [1] {agent['name']}  ->  {agent_answer}")
+    print(f"      {agent_reasoning}")
+    print(f"\n  [2] {orch['name']}  ->  {orch_answer}")
+    print(f"      {orch_reasoning}")
+    print(f"\n  valid: {', '.join(valid)}")
+    print("\nEnter 1, 2, or type a value:", end=" ", flush=True)
+
+    t0 = time.time()
+    try:
+        raw = input().strip()
+    except EOFError:
+        # No terminal attached: fall back to the agent's judgement and
+        # mark it, so an unattended run cannot silently fabricate a
+        # human decision.
+        print("  (no input available - keeping the agent's answer)")
+        return agent_answer, "no_human_available", 0.0
+    latency = time.time() - t0
+
+    if raw in ("", "1"):
+        return agent_answer, "accepted_agent", latency
+    if raw == "2":
+        return orch_answer, "accepted_orchestrator", latency
+    for v in valid:
+        if raw.lower() == v.lower():
+            if v == agent_answer:
+                return v, "accepted_agent", latency
+            if v == orch_answer:
+                return v, "accepted_orchestrator", latency
+            return v, "modified", latency
+
+    print(f"  (not a valid value - keeping {agent_answer})")
+    return agent_answer, "accepted_agent", latency
 
 # Each domain is anchored to the component names that belong to it. An
 # abstract description alone ("version control operations") performed
@@ -585,12 +649,19 @@ def run_router(client, ep, limiter, k, log, model, pool):
                  "samples_ok": ok, "samples_failed": k - ok, "calls": k},
     }
 
-def run_b(client, ep, limiter, k, log, model, pool):
-    """Arm B: Router -> domain orchestrator -> functional agents -> review.
+def _mas(client, ep, limiter, log, model, pool, human):
+    """Shared implementation of Arms B and C.
 
-    Four calls per episode against Arm A0's five, and the difference is
-    not engineered away: resource efficiency is one of the metrics under
-    comparison, so the cost of each architecture is reported as measured.
+    The arms differ at exactly one point: where an orchestrator
+    disagrees with its functional agent, Arm B takes the orchestrator's
+    correction and Arm C refers the case to a human. Routing, agent
+    definitions, prompts and the review step are identical, so any
+    difference between the arms is attributable to the human rather
+    than to the architecture.
+
+    Four calls per episode against Arm A0's three to five. The counts
+    are not equalised: resource efficiency is itself under comparison,
+    so each architecture's cost is reported as measured.
     """
     agents = load_agents()
 
@@ -601,9 +672,13 @@ def run_b(client, ep, limiter, k, log, model, pool):
     orch = orchestrator_for(agents, domain)
 
     predictions = {"component": comp, "domain": domain}
-    confidence, agreements = {}, {}
+    confidence, agreements, escalated = {}, {}, {}
     usage_tot, secs_tot = Counter(r_usage), r_secs
     asked = set(ep["labels_requested"])
+
+    board = [{"author": "router", "key": "domain", "value": domain,
+              "reasoning": f"component predicted as {comp}"}]
+    escalations = []
 
     for agent in (agents["severity-agent"], agents["resolution-agent"]):
         label = agent["answers"]
@@ -616,25 +691,48 @@ def run_b(client, ep, limiter, k, log, model, pool):
         secs_tot += s1
         if answer is None:
             continue
+        board.append({"author": agent["name"], "key": label,
+                      "value": answer, "reasoning": reasoning})
 
-        final, agreed, u2, s2 = run_review(
+        final, agreed, u2, s2, orch_answer, orch_reasoning = run_review(
             client, ep, agent, orch, answer, reasoning,
             limiter, model, pool, log)
         usage_tot.update(u2)
         secs_tot += s2
+        board.append({"author": orch["name"], "key": f"review-{label}",
+                      "value": ("agree" if agreed else "disagree"),
+                      "reasoning": orch_reasoning})
+
+        esc = False
+        if agreed is False and human:
+            esc = True
+            final, action, latency = ask_human(
+                ep, label, agent, orch, answer, reasoning,
+                orch_answer, orch_reasoning)
+            escalations.append({
+                "label": label, "agent_name": agent["name"],
+                "agent_answer": answer, "agent_reasoning": reasoning,
+                "orch_name": orch["name"], "orch_answer": orch_answer,
+                "orch_reasoning": orch_reasoning,
+                "human_answer": final, "action": action,
+                "latency_seconds": round(latency, 2)})
+            board.append({"author": "human", "key": label,
+                          "value": final, "reasoning": action})
 
         predictions[label] = final
         agreements[label] = agreed
+        escalated[label] = esc
         # Binary by construction: the orchestrator either stands behind
         # its team member's call or it does not.
         confidence[label] = (None if agreed is None else float(agreed))
 
-    calls = 1 + 2 * len([l for l in asked if l in ("severity",
-                                                   "resolution_class")])
+    calls = 1 + 2 * len([l for l in asked
+                         if l in ("severity", "resolution_class")])
     ok = sum(1 for l in log if l["episode_id"] == ep["episode_id"] and l["ok"])
     return {
         "predictions": predictions,
         "confidence": confidence,
+        "escalated": escalated,
         "meta": {"tokens_in": usage_tot["tokens_in"],
                  "tokens_out": usage_tot["tokens_out"],
                  "tokens_thinking": usage_tot["tokens_thinking"],
@@ -642,9 +740,21 @@ def run_b(client, ep, limiter, k, log, model, pool):
                  "domain_routed_to": domain,
                  "orchestrator": orch["name"],
                  "agreements": agreements,
+                 "n_escalated": sum(1 for v in escalated.values() if v),
+                 "blackboard": board,
+                 "escalations": escalations,
                  "samples_ok": ok, "samples_failed": max(calls - ok, 0),
                  "calls": calls},
     }
+
+def run_b(client, ep, limiter, k, log, model, pool):
+    """Arm B: autonomous. Disagreements resolved by the orchestrator."""
+    return _mas(client, ep, limiter, log, model, pool, human=False)
+
+
+def run_c(client, ep, limiter, k, log, model, pool):
+    """Arm C: HOMAS. Disagreements referred to the human."""
+    return _mas(client, ep, limiter, log, model, pool, human=True)
 
 
 # -------------------------------------------------------------------- arms
@@ -705,7 +815,7 @@ def run_a0(client, ep, limiter, k, log, model, pool):
     }
 
 
-ARMS = {"A0": run_a0, "ROUTER": run_router, "B": run_b}
+ARMS = {"A0": run_a0, "ROUTER": run_router, "B": run_b, "C": run_c}
 
 
 # -------------------------------------------------------------------- main
@@ -725,6 +835,29 @@ def ensure_tables(engine):
               ok boolean, error text, raw text,
               tokens_in int, tokens_out int, tokens_thinking int)"""))
 
+        # Run-scoped shared workspace. Each participant records what it
+        # found, so an episode leaves an auditable trace and the Arm C
+        # interface has something to read. Horizontal exchange between
+        # orchestrators is supported but not exercised, since routing
+        # assigns one domain owner per report.
+        con.execute(text("""
+            CREATE TABLE IF NOT EXISTS blackboard (
+              run_id text, episode_id text, author text,
+              key text, value text, reasoning text,
+              created_at timestamptz DEFAULT now())"""))
+
+        # One row per escalation. Source of the human-involvement
+        # metrics: escalation rate, decision acceptance rate, approval
+        # latency, and whether the human sided with the agent or its
+        # orchestrator.
+        con.execute(text("""
+            CREATE TABLE IF NOT EXISTS approvals (
+              run_id text, episode_id text, label text,
+              agent_name text, agent_answer text, agent_reasoning text,
+              orch_name text, orch_answer text, orch_reasoning text,
+              human_answer text, action text,
+              latency_seconds double precision,
+              created_at timestamptz DEFAULT now())"""))
 
 def main():
     ap = argparse.ArgumentParser()
@@ -785,7 +918,7 @@ def main():
             print(f"  [{n:>3}/{len(episodes)}] {mark}{ep['episode_id']}  "
                   f"routed={str(got):<16} truth={truth:<16} "
                   f"{time.time() - t0:.0f}s", flush=True)
-        elif args.arm == "B":
+        elif args.arm in ("B", "C"):
             ag = out["meta"]["agreements"]
             marks = " ".join(
                 f"{l[:3]}={'OK' if v else ('XX' if v is False else '??')}"
@@ -801,6 +934,14 @@ def main():
                   f"ok={ok}/{args.k}  {time.time() - t0:.0f}s", flush=True)
     finished = datetime.now(timezone.utc)
     pool.shutdown(wait=True)
+
+    # Lift the blackboard and escalation records out of meta before the
+    # predictions file is written: they belong in their own tables, and
+    # the predictions file stays readable.
+    board_rows = [{**b, "run_id": run_id, "episode_id": r["episode_id"]}
+                  for r in rows for b in r["meta"].pop("blackboard", [])]
+    appr_rows = [{**a, "run_id": run_id, "episode_id": r["episode_id"]}
+                 for r in rows for a in r["meta"].pop("escalations", [])]
 
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -829,6 +970,14 @@ def main():
             "fail": tot["samples_failed"]})
     pd.DataFrame([{**c, "run_id": run_id} for c in log]).to_sql(
         "agent_calls", engine, if_exists="append", index=False)
+
+    if board_rows:
+        pd.DataFrame(board_rows).to_sql("blackboard", engine,
+                                        if_exists="append", index=False)
+    if appr_rows:
+        pd.DataFrame(appr_rows).to_sql("approvals", engine,
+                                       if_exists="append", index=False)
+        print(f"  {len(appr_rows)} escalations recorded")
 
     print(f"\nwritten: {path}")
     print(f"  {tot['tokens_in']:,} in + {tot['tokens_thinking']:,} thinking "
